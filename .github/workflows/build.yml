@@ -1,0 +1,92 @@
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'generate_images.py'
+      - 'github_stats.py'
+      - 'templates/**'
+      - '.github/workflows/build.yml'
+  schedule:
+    - cron: '23 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stats:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Restore contributors cache
+        id: restore-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .cache/contributors.json
+          key: stats-contributors-v1-
+          restore-keys: |
+            stats-contributors-v1-
+
+      - name: Generate images
+        id: generate
+        run: python3 generate_images.py
+        env:
+          ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
+          GITHUB_ACTOR: ${{ github.repository_owner }}
+          EXCLUDE_FORKED_REPOS: 'true'
+          STATS_CACHE_PATH: .cache/contributors.json
+
+      - name: Save contributors cache
+        if: steps.generate.outputs.cache_updated == 'true' && steps.generate.outputs.cache_hash != ''
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: .cache/contributors.json
+          key: stats-contributors-v1-${{ steps.generate.outputs.cache_hash }}
+
+      - name: Publish stats images to output branch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tmp_index=$(mktemp)
+          trap 'rm -f "$tmp_index"' EXIT
+          rm -f "$tmp_index"
+
+          overview_blob=$(git hash-object -w generated/overview.svg)
+          languages_blob=$(git hash-object -w generated/languages.svg)
+
+          new_tree=$(
+            GIT_INDEX_FILE="$tmp_index" bash -c '
+              git update-index --add --cacheinfo "100644,$1,overview.svg"
+              git update-index --add --cacheinfo "100644,$2,languages.svg"
+              git write-tree
+            ' _ "$overview_blob" "$languages_blob"
+          )
+
+          if git fetch --depth=1 origin output:refs/remotes/origin/output 2>/dev/null; then
+            old_tree=$(git rev-parse 'origin/output^{tree}')
+            if [ "$new_tree" = "$old_tree" ]; then
+              echo "No changes in generated images, skipping push."
+              exit 0
+            fi
+          fi
+
+          commit=$(
+            GIT_AUTHOR_NAME="github-actions[bot]" \
+            GIT_AUTHOR_EMAIL="github-actions[bot]@users.noreply.github.com" \
+            GIT_COMMITTER_NAME="github-actions[bot]" \
+            GIT_COMMITTER_EMAIL="github-actions[bot]@users.noreply.github.com" \
+            git commit-tree "$new_tree" -m "Update stats images"
+          )
+
+          git push --force origin "${commit}:refs/heads/output"
